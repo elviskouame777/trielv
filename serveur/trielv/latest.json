@@ -1,0 +1,5 @@
+{
+  "version": "1.9",
+  "url": "https://maj.evostudio.fr/trielv/TRIELV-1.9.pkg",
+  "notes": "Les comptes email:pass (sans site) sont désormais rangés par fournisseur de messagerie : Google, Microsoft, Yahoo, Apple, Proton… Détection instantanée pour les fournisseurs connus, et par enregistrement MX (en arrière-plan) pour les domaines personnalisés."
+}

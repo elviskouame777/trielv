@@ -1,0 +1,14 @@
+# Données sensibles — ne jamais publier
+exemple.txt
+*.txt
+
+# Artefacts de build
+*.pkg
+TRIELV.app/
+build/
+*.dSYM/
+
+# macOS / iCloud
+.DS_Store
+._*
+.AppleDouble
