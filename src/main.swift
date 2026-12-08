@@ -18,6 +18,27 @@ struct Account: Identifiable, Hashable {
 enum ToastKind { case success, info, warning }
 struct ToastData: Equatable { let text: String; let icon: String; let kind: ToastKind }
 
+// Format d'export.  full = site:email:mdp (ligne brute) · emailPass = email:mdp · emailOnly = email seul.
+enum ExportMode {
+    case full, emailPass, emailOnly
+    var column: String {
+        switch self {
+        case .full:      return "raw"
+        case .emailPass: return "email||':'||pw"
+        case .emailOnly: return "email"
+        }
+    }
+    // Clause supplémentaire : pour les emails seuls, on ignore les lignes sans adresse.
+    var extraWhere: String { self == .emailOnly ? " AND email<>''" : "" }
+    var suffix: String {
+        switch self {
+        case .full:      return ""
+        case .emailPass: return "_email-pass"
+        case .emailOnly: return "_emails"
+        }
+    }
+}
+
 // Parsing robuste : gère site:email:mdp ET les URL (https://, http://, android://…),
 // le www., les ports (:443) et les chemins (/login). Le domaine = le vrai hôte.
 func parseAccount(_ line: String) -> (site: String, email: String, pw: String) {
@@ -314,6 +335,36 @@ final class DB {
         return (addedCount, processed - addedCount)
     }
 
+    // Ajoute des adresses email seules, sans mot de passe (raw = email, pw vide).
+    // Chaque ligne = une adresse ; si la ligne contient d'autres champs, on garde le jeton avec « @ ».
+    func addEmails(_ lines: [String]) -> (added: Int, dup: Int) {
+        var processed = 0, addedCount = 0
+        var adds: [String: Int] = [:]
+        exec("BEGIN TRANSACTION;")
+        var stmt: OpaquePointer?
+        sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO accounts(raw,domain,email,pw,nosite,edom) VALUES(?,?,?,?,?,?);", -1, &stmt, nil)
+        for line in lines {
+            var e = line.trimmingCharacters(in: .whitespaces)
+            if e.isEmpty { continue }
+            // isoler l'adresse si d'autres champs sont collés (espaces, virgules, points-virgules, deux-points, tab)
+            if !e.contains("@") || e.contains(where: { " ,;\t".contains($0) }) {
+                for tok in e.components(separatedBy: CharacterSet(charactersIn: " ,;:\t")) where tok.contains("@") { e = tok; break }
+            }
+            guard e.contains("@") else { continue }
+            processed += 1
+            let ed = emailDomain(e)
+            let dom = knownProvider(ed) ?? "Autres"
+            sqlite3_reset(stmt); sqlite3_clear_bindings(stmt)
+            bindText(stmt, 1, e); bindText(stmt, 2, dom); bindText(stmt, 3, e); bindText(stmt, 4, "")
+            sqlite3_bind_int(stmt, 5, 1); bindText(stmt, 6, ed)
+            sqlite3_step(stmt)
+            if sqlite3_changes(db) == 1 { adds[dom, default: 0] += 1; addedCount += 1 }
+        }
+        sqlite3_finalize(stmt); exec("COMMIT;")
+        applyDomainAdds(adds, total: addedCount)
+        return (addedCount, processed - addedCount)
+    }
+
     // Total lu depuis meta (instantané) ; repli sur un COUNT(*) si l'agrégat n'est pas encore construit.
     func count() -> Int { metaInt("total") ?? scalar("SELECT COUNT(*) FROM accounts;") }
     // Nb de domaines = nb de lignes de l'agrégat (≈1,4 M, instantané) au lieu d'un COUNT(DISTINCT) sur 123 M.
@@ -371,12 +422,11 @@ final class DB {
         return Account(id: Int(sqlite3_column_int64(stmt, 0)), raw: col(1), site: col(2), email: col(3), password: col(4))
     }
 
-    // Export d'un domaine en flux. withDomain=false => lignes "email:motdepasse" seulement.
-    func exportDomain(_ domain: String, to url: URL, withDomain: Bool) {
+    // Export d'un domaine en flux, selon le format choisi (brut / email:mdp / email seul).
+    func exportDomain(_ domain: String, to url: URL, mode: ExportMode) {
         FileManager.default.createFile(atPath: url.path, contents: nil)
         guard let fh = try? FileHandle(forWritingTo: url) else { return }
-        let sql = withDomain ? "SELECT raw FROM accounts WHERE domain=?;"
-                             : "SELECT email||':'||pw FROM accounts WHERE domain=?;"
+        let sql = "SELECT \(mode.column) FROM accounts WHERE domain=?\(mode.extraWhere);"
         var stmt: OpaquePointer?
         sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         bindText(stmt, 1, domain)
@@ -386,11 +436,13 @@ final class DB {
         sqlite3_finalize(stmt); try? fh.close()
     }
 
-    // Export de toute la base en flux. withDomain=false => lignes "email:motdepasse" seulement.
-    func exportAll(to url: URL, withDomain: Bool) {
+    // Export de toute la base en flux, selon le format choisi.
+    func exportAll(to url: URL, mode: ExportMode) {
         FileManager.default.createFile(atPath: url.path, contents: nil)
         guard let fh = try? FileHandle(forWritingTo: url) else { return }
-        let sql = withDomain ? "SELECT raw FROM accounts;" : "SELECT email||':'||pw FROM accounts;"
+        // emailOnly : on part d'un WHERE au lieu d'un AND (pas de clause existante).
+        let whereClause = mode == .emailOnly ? " WHERE email<>''" : ""
+        let sql = "SELECT \(mode.column) FROM accounts\(whereClause);"
         var stmt: OpaquePointer?
         sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         while sqlite3_step(stmt) == SQLITE_ROW {
@@ -516,6 +568,7 @@ final class Store: ObservableObject {
     @Published var preparing = false      // construction initiale des agrégats (une seule fois)
     // sheets
     @Published var showAdd = false
+    @Published var addEmailsOnly = false
     @Published var pasteText = ""
     private var toastToken = UUID()
     private var sidebarWork: DispatchWorkItem?      // anti-rebond de la recherche
@@ -680,32 +733,46 @@ final class Store: ObservableObject {
         }
     }
 
+    // Ajout d'adresses email seules (sans mot de passe).
+    func addPastedEmails(_ t: String) {
+        let lines = t.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).map(String.init)
+        work.async {
+            let r = self.db.addEmails(lines)
+            DispatchQueue.main.async {
+                var msg = "\(r.added) email\(r.added > 1 ? "s" : "") ajouté\(r.added > 1 ? "s" : "")"
+                if r.dup > 0 { msg += " · \(r.dup) doublon\(r.dup > 1 ? "s" : "") ignoré\(r.dup > 1 ? "s" : "")" }
+                self.notify(msg, "envelope.fill")
+                self.refreshStats(); self.refreshSidebar()
+            }
+        }
+    }
+
     func displayName(_ d: String?) -> String {
         guard let d = d else { return "" }
         return d.isEmpty ? "Sans site" : d
     }
 
-    func exportSelected(withDomain: Bool) {
+    func exportSelected(mode: ExportMode) {
         guard let d = selectedDomain else { return }
         let base = (d.isEmpty ? "sans_site" : d.replacingOccurrences(of: ".", with: "_"))
-        let name = base + (withDomain ? "" : "_email-pass") + ".txt"
+        let name = base + mode.suffix + ".txt"
         let p = NSSavePanel(); p.nameFieldStringValue = name; p.allowedContentTypes = [.plainText]
         if p.runModal() == .OK, let url = p.url {
             work.async {
-                self.db.exportDomain(d, to: url, withDomain: withDomain)
+                self.db.exportDomain(d, to: url, mode: mode)
                 DispatchQueue.main.async { self.notify("Export terminé : \(url.lastPathComponent)", "square.and.arrow.up.fill") }
             }
         }
     }
 
-    func exportAll(withDomain: Bool) {
+    func exportAll(mode: ExportMode) {
         guard totalCount > 0 else { notify("Base vide.", "exclamationmark.triangle.fill", .warning); return }
-        let name = withDomain ? "trielv_export_complet.txt" : "trielv_export_email-pass.txt"
+        let name = "trielv_export" + (mode == .full ? "_complet" : mode.suffix) + ".txt"
         let p = NSSavePanel(); p.nameFieldStringValue = name; p.allowedContentTypes = [.plainText]
         if p.runModal() == .OK, let url = p.url {
             notify("Export en cours…", "square.and.arrow.up.fill", .info)
             work.async {
-                self.db.exportAll(to: url, withDomain: withDomain)
+                self.db.exportAll(to: url, mode: mode)
                 DispatchQueue.main.async { self.notify("Export complet terminé : \(url.lastPathComponent)", "checkmark.circle.fill") }
             }
         }
@@ -768,8 +835,9 @@ struct RootView: View {
             Button { store.pasteText = ""; store.showAdd = true }
                 label: { Label("Ajouter", systemImage: "plus") }
             Menu {
-                Button("Avec domaine  (site:email:pass)") { store.exportAll(withDomain: true) }
-                Button("Sans domaine  (email:pass)") { store.exportAll(withDomain: false) }
+                Button("Avec domaine  (site:email:pass)") { store.exportAll(mode: .full) }
+                Button("Sans domaine  (email:pass)") { store.exportAll(mode: .emailPass) }
+                Button("Emails seulement  (sans mot de passe)") { store.exportAll(mode: .emailOnly) }
             } label: { Label("Exporter tout", systemImage: "square.and.arrow.up.on.square") }
                 .disabled(store.totalCount == 0)
         }
@@ -782,14 +850,25 @@ struct RootView: View {
     private var addSheet: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Ajouter des comptes").font(.headline)
-            Text("Une ligne par compte :  site:email:motdepasse").font(.caption).foregroundColor(.secondary)
+            Picker("", selection: $store.addEmailsOnly) {
+                Text("Comptes (site:email:mdp)").tag(false)
+                Text("Emails seuls (sans mot de passe)").tag(true)
+            }.pickerStyle(.segmented).labelsHidden()
+            Text(store.addEmailsOnly
+                 ? "Une adresse email par ligne.  Elles sont rangées par fournisseur (Google, Microsoft…)."
+                 : "Une ligne par compte :  site:email:motdepasse")
+                .font(.caption).foregroundColor(.secondary)
             TextEditor(text: $store.pasteText).font(.system(.body, design: .monospaced))
                 .frame(minWidth: 520, minHeight: 240)
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.3)))
             HStack {
                 Button("Annuler") { store.showAdd = false }
                 Spacer()
-                Button("Ajouter") { store.addPasted(store.pasteText); store.showAdd = false }.keyboardShortcut(.defaultAction)
+                Button("Ajouter") {
+                    if store.addEmailsOnly { store.addPastedEmails(store.pasteText) }
+                    else { store.addPasted(store.pasteText) }
+                    store.showAdd = false
+                }.keyboardShortcut(.defaultAction)
             }
         }.padding(18)
     }
@@ -1004,8 +1083,9 @@ struct DetailView: View {
             Spacer()
             Button { store.copyDomain() } label: { Label("Tout copier", systemImage: "doc.on.doc") }
             Menu {
-                Button("Avec domaine  (site:email:pass)") { store.exportSelected(withDomain: true) }
-                Button("Sans domaine  (email:pass)") { store.exportSelected(withDomain: false) }
+                Button("Avec domaine  (site:email:pass)") { store.exportSelected(mode: .full) }
+                Button("Sans domaine  (email:pass)") { store.exportSelected(mode: .emailPass) }
+                Button("Emails seulement  (sans mot de passe)") { store.exportSelected(mode: .emailOnly) }
             } label: { Label("Exporter", systemImage: "square.and.arrow.up") }
                 .menuStyle(.borderlessButton).frame(width: 130)
         }.padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 10)

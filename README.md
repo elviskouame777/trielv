@@ -38,10 +38,17 @@ Application en un seul fichier : [`src/main.swift`](src/main.swift).
 
 ## Mises à jour
 
-Distribuées via les **Releases** de ce dépôt. Pour publier :
+Distribuées via les **Releases** de ce dépôt. Pour publier, le plus simple :
 
 ```bash
-gh release create vX.Y TRIELV-X.Y.pkg --title "TRIELV X.Y" --notes "…" --latest
+./publish.sh 2.2        # build + crée la release v2.2 et y attache le .pkg
+```
+
+`publish.sh` construit l'app, crée (ou met à jour) la release `vX.Y`, y
+attache `TRIELV-X.Y.pkg` et la marque `--latest`. Équivalent manuel :
+
+```bash
+gh release create vX.Y TRIELV-X.Y.pkg --repo elviskouame777/trielv --title "TRIELV X.Y" --notes "…" --latest
 ```
 
 ## Confidentialité

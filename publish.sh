@@ -1,51 +1,33 @@
 #!/bin/zsh
-# Publie TRIELV sur https://maj.evostudio.fr/trielv/ (servi depuis ~/MAJ/trielv).
-# Usage : ./publish.sh <version>        ex. ./publish.sh 1.7
+# Publie TRIELV comme release GitHub (canal de MAJ depuis la 2.1).
+# Dépôt : elviskouame777/trielv — l'app lit l'API releases/latest.
+# Usage : ./publish.sh <version>        ex. ./publish.sh 2.2
 #   - construit l'app + le .pkg (via build.sh)
-#   - copie le .pkg dans ~/MAJ/trielv/
-#   - écrit latest.json (lu par l'app pour les mises à jour auto)
-#   - génère la page de téléchargement + ajoute/rafraîchit la carte sur l'accueil
+#   - crée/met à jour la release vX.Y et y attache le .pkg
+#   - marque la release comme "latest" (lue par l'app pour les MAJ auto)
 set -e
 cd "${0:A:h}"
-V="${1:?Donne la version, ex: ./publish.sh 1.7}"
-MAJ="$HOME/MAJ/trielv"
+V="${1:?Donne la version, ex: ./publish.sh 2.2}"
+REPO="elviskouame777/trielv"
+TAG="v$V"
+PKG="TRIELV-$V.pkg"
+
+command -v gh >/dev/null || { echo "gh (GitHub CLI) introuvable. Installe-le : brew install gh"; exit 1; }
 
 echo "▶ Build $V"
 ./build.sh "$V" >/dev/null
-[[ -f "TRIELV-$V.pkg" ]] || { echo "pkg introuvable : TRIELV-$V.pkg"; exit 1; }
+[[ -f "$PKG" ]] || { echo "pkg introuvable : $PKG"; exit 1; }
 
-mkdir -p "$MAJ"
-# binaire d'abord, puis latest.json (l'app ne voit la version qu'une fois le .pkg en place)
-cp "TRIELV-$V.pkg" "$MAJ/.TRIELV-$V.pkg.part" && mv "$MAJ/.TRIELV-$V.pkg.part" "$MAJ/TRIELV-$V.pkg"
+NOTES="${2:-Nouvelle version $V de TRIELV.}"
 
-cat > "$MAJ/latest.json" <<JSON
-{
-  "version": "$V",
-  "url": "https://maj.evostudio.fr/trielv/TRIELV-$V.pkg",
-  "notes": "Nouvelle version $V de TRIELV."
-}
-JSON
-
-# Page de téléchargement (si le générateur maison est présent)
-if [[ -f "$HOME/MAJ-serveur/page.py" ]]; then
-  NOTES=$(mktemp); echo "# TRIELV $V" > "$NOTES"
-  python3 "$HOME/MAJ-serveur/page.py" "$MAJ" "TRIELV" "$V" "$NOTES" \
-    "TRIELV-$V.pkg=Mac (Apple Silicon) — installateur" >/dev/null || true
-  rm -f "$NOTES"
+if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+  echo "▶ Release $TAG existe déjà — mise à jour du .pkg"
+  gh release upload "$TAG" "$PKG" --repo "$REPO" --clobber
+  gh release edit "$TAG" --repo "$REPO" --latest --notes "$NOTES"
+else
+  echo "▶ Création de la release $TAG"
+  gh release create "$TAG" "$PKG" --repo "$REPO" \
+    --title "TRIELV $V" --notes "$NOTES" --latest
 fi
 
-# Carte sur la page d'accueil ~/MAJ/index.html
-python3 - "$V" <<'PY' || true
-import os,re,sys
-p=os.path.expanduser('~/MAJ/index.html')
-if os.path.exists(p):
-    h=open(p,encoding='utf-8').read(); v=sys.argv[1]
-    card=f'<a class="app" href="trielv/"><b>TRIELV</b><span>Gestionnaire de comptes par domaine (site:email:mdp) — Mac (Apple Silicon) · version {v}</span></a>'
-    h=re.sub(r'<a class="app" href="trielv/">.*?</a>',card,h) if 'href="trielv/"' in h else h.replace('<footer>',card+'<footer>',1)
-    open(p+'.tmp','w',encoding='utf-8').write(h); os.replace(p+'.tmp',p)
-PY
-
-# Nettoie les anciens .pkg de TRIELV
-find "$MAJ" -maxdepth 1 -name 'TRIELV-*.pkg' ! -name "TRIELV-$V.pkg" -delete 2>/dev/null || true
-
-echo "✅ Publié : https://maj.evostudio.fr/trielv/  (version $V)"
+echo "✅ Publié : https://github.com/$REPO/releases/tag/$TAG  (version $V)"
