@@ -596,7 +596,10 @@ final class Store: ObservableObject {
                 UserDefaults.standard.set(1, forKey: "aggVersion")
                 DispatchQueue.main.async { self.preparing = false }
             }
-            DispatchQueue.main.async { self.refreshStats(); self.refreshSidebar() }
+            // Afficher les stats TOUT DE SUITE (on est déjà sur la file `work`), avant la tâche MX de fond.
+            self.pushStatsInline()
+            let side0 = self.db.topDomains(300)
+            DispatchQueue.main.async { self.sidebarDomains = side0.map { ($0.0, $0.1) } }
 
             // Ancienne migration de parsing (URL/http) : ne tourne que sur une base jamais corrigée.
             if UserDefaults.standard.integer(forKey: "parserVersion") < 3 {
@@ -622,35 +625,47 @@ final class Store: ObservableObject {
     @Published var resolvingMX = false
     func resolveProviders() {
         work.async {
-            let first = self.db.unresolvedEmailDomains(limit: 1)
-            if first.isEmpty { return }
+            if self.db.unresolvedEmailDomains(limit: 1).isEmpty { return }
             DispatchQueue.main.async { self.resolvingMX = true }
-            var rounds = 0
-            while true {
-                let doms = self.db.unresolvedEmailDomains(limit: 400)
-                if doms.isEmpty { break }
-                // résolution réseau en parallèle (16 à la fois), sans toucher la base
-                var results = [String: String]()
-                let lock = NSLock(); let grp = DispatchGroup()
-                let sem = DispatchSemaphore(value: 16)
-                let net = DispatchQueue(label: "trielv.mx", attributes: .concurrent)
-                for d in doms {
-                    if let cached = self.db.cachedProvider(d) { results[d] = cached; continue }
+            self.resolveRound(0)
+        }
+    }
+
+    // Un lot par cycle. Point clé : la résolution réseau (lente) se fait HORS de la file `work`,
+    // et on ré-enfile le lot suivant via `work.async`. La file est donc libre entre les lots →
+    // l'affichage des stats, la recherche et l'ouverture d'un domaine ne sont jamais gelés.
+    private func resolveRound(_ rounds: Int) {
+        work.async {
+            let doms = self.db.unresolvedEmailDomains(limit: 400)
+            if doms.isEmpty || rounds > 500 {   // terminé (ou garde-fou)
+                self.db.rebuildAggregates()
+                self.pushStatsInline()
+                let side = self.db.topDomains(300)
+                DispatchQueue.main.async {
+                    self.resolvingMX = false
+                    self.notify("Classement par fournisseur (MX) terminé.", "tray.2.fill")
+                    self.sidebarDomains = side.map { ($0.0, $0.1) }
+                }
+                return
+            }
+            // lecture rapide du cache sur `work` ; le reste part en réseau
+            var cached = [String: String](); var toResolve: [String] = []
+            for d in doms { if let p = self.db.cachedProvider(d) { cached[d] = p } else { toResolve.append(d) } }
+
+            let net = DispatchQueue(label: "trielv.mx.net", attributes: .concurrent)
+            net.async {
+                var results = cached
+                let lock = NSLock(); let grp = DispatchGroup(); let sem = DispatchSemaphore(value: 16)
+                for d in toResolve {
                     grp.enter(); sem.wait()
                     net.async { let p = resolveMXProvider(d); lock.lock(); results[d] = p; lock.unlock(); sem.signal(); grp.leave() }
                 }
                 grp.wait()
-                // écritures base (file série)
-                for (d, p) in results { self.db.setCachedProvider(d, p); if p != "Autres" { self.db.applyProvider(emailDomain: d, provider: p) } }
-                rounds += 1
-                if rounds > 500 { break } // garde-fou
-            }
-            // Les domaines « Autres » ont été reclassés par fournisseur : agrégat recalculé une fois.
-            self.db.rebuildAggregates()
-            DispatchQueue.main.async {
-                self.resolvingMX = false
-                self.notify("Classement par fournisseur (MX) terminé.", "tray.2.fill")
-                self.refreshStats(); self.refreshSidebar()
+                // retour sur `work` juste pour les écritures (rapides), puis lot suivant
+                self.work.async {
+                    for (d, p) in results { self.db.setCachedProvider(d, p); if p != "Autres" { self.db.applyProvider(emailDomain: d, provider: p) } }
+                    self.resolveRound(rounds + 1)
+                }
             }
         }
     }
@@ -661,6 +676,16 @@ final class Store: ObservableObject {
         withAnimation(.spring(response: 0.3)) { toast = ToastData(text: text, icon: icon, kind: kind) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
             if self.toastToken == id { withAnimation { self.toast = nil } }
+        }
+    }
+
+    // Calcule les stats et les pousse à l'UI. À appeler UNIQUEMENT depuis la file `work`
+    // (évite d'enfiler un bloc qui pourrait être retardé derrière une tâche de fond).
+    private func pushStatsInline() {
+        let c = db.count(); let d = db.domainCount(); let top = db.topDomains(12); let e = db.countForDomain("")
+        DispatchQueue.main.async {
+            self.totalCount = c; self.totalDomains = d; self.emptyCount = e
+            self.topDomainsCache = top.map { ($0.0, $0.1) }
         }
     }
 
